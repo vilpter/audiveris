@@ -522,6 +522,29 @@ public class ClefInter
         };
     }
 
+    //--------//
+    // create //
+    //--------//
+    /**
+     * Create a clef of a kind known from other cues than its shape, such as the two dots
+     * of a bass clef whose body the classifier does not know.
+     *
+     * @param glyph underlying glyph
+     * @param shape clef shape
+     * @param grade evaluated grade
+     * @param staff related staff
+     * @param kind  the clef kind
+     * @return the created clef
+     */
+    public static ClefInter create (Glyph glyph,
+                                    Shape shape,
+                                    Double grade,
+                                    Staff staff,
+                                    ClefKind kind)
+    {
+        return new ClefInter(glyph, shape, grade, staff, kind);
+    }
+
     //---------//
     // fKindOf //
     //---------//
