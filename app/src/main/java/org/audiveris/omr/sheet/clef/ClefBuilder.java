@@ -33,6 +33,7 @@ import org.audiveris.omr.glyph.GlyphLink;
 import org.audiveris.omr.glyph.Glyphs;
 import org.audiveris.omr.glyph.Grades;
 import org.audiveris.omr.glyph.Shape;
+import org.audiveris.omr.image.PixelSource;
 import static org.audiveris.omr.glyph.Shape.C_CLEF;
 import static org.audiveris.omr.glyph.Shape.F_CLEF;
 import static org.audiveris.omr.glyph.Shape.G_CLEF;
@@ -47,6 +48,7 @@ import org.audiveris.omr.sheet.Scale;
 import org.audiveris.omr.sheet.Scale.InterlineScale;
 import org.audiveris.omr.sheet.Sheet;
 import org.audiveris.omr.sheet.Staff;
+import org.audiveris.omr.sheet.grid.LineInfo;
 import org.audiveris.omr.sheet.SystemInfo;
 import org.audiveris.omr.sheet.header.StaffHeader;
 import org.audiveris.omr.sig.GradeUtil;
@@ -76,6 +78,7 @@ import ij.process.ByteProcessor;
 
 import java.awt.Point;
 import java.awt.Rectangle;
+import java.awt.geom.Point2D;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -116,6 +119,12 @@ public class ClefBuilder
             G_CLEF_8VB,
             C_CLEF,
             PERCUSSION_CLEF);
+
+    /** Pitch of the bass clef dot above the F line. */
+    private static final int UPPER_DOT_PITCH = -3;
+
+    /** Pitch of the bass clef dot below the F line. */
+    private static final int LOWER_DOT_PITCH = -1;
 
     /**
      * All possible clef symbols on a 1-line staff.
@@ -223,7 +232,360 @@ public class ClefBuilder
         if (!bestMap.isEmpty() && bestGrade(bestMap) >= constants.minRegisteredGrade
                 .getValue()) {
             registerClefs(bestMap.values());
+        } else if (!staff.isOneLineStaff()) {
+            logger.debug("Staff#{} no header clef registered, candidates: {}", staff.getId(),
+                    bestMap.values());
+
+            // Last resort: a bass clef the classifier does not know (the old English form,
+            // shaped like a reversed C, for instance) still has its two dots around the F line.
+            final ClefInter bass = findDottedBassClef();
+
+            if (bass != null) {
+                final ClefInter weak = bestMap.get(ClefKind.BASS);
+
+                if (weak != null) {
+                    // The dots confirm the classifier's own weak bass clef: keep its glyph
+                    registerClefs(Arrays.asList(weak));
+                } else {
+                    registerClefs(Arrays.asList(bass));
+                    final Rectangle box = bass.getGlyph().getBounds();
+                    staff.setClefStop(box.x + box.width - 1);
+                }
+
+                logger.debug("Staff#{} bass clef found by its dots: {}", staff.getId(), bass);
+            }
         }
+    }
+
+    //--------------------//
+    // findDottedBassClef //
+    //--------------------//
+    /**
+     * Retrieve a bass clef by its two dots, one in either space around the F line (the
+     * second line from the top), right after a large glyph that crosses that line.
+     * <p>
+     * Every bass clef has the dots, whatever the shape of its body, and no other header
+     * symbol puts two of them there: repeat dots surround the middle line.
+     * The dots are looked for column by column in the staff-free image, since in a scan
+     * one of them often touches the clef body through what is left of a staff line.
+     *
+     * @return the bass clef, not yet registered, or null
+     */
+    private ClefInter findDottedBassClef ()
+    {
+        final ByteProcessor source = sheet.getPicture().getSource(Picture.SourceKey.NO_STAFF);
+        final List<LineInfo> lines = staff.getLines();
+        final int xMin = outerRect.x;
+        // The dots of a wide clef can lie a bit beyond the usual clef area
+        final int xMax = Math.min(
+                source.getWidth() - 2,
+                outerRect.x + outerRect.width - 1 + params.maxDotSize);
+        final List<int[]> uppers = new ArrayList<>();
+        final List<int[]> lowers = new ArrayList<>();
+        List<Glyph> parts = null;
+        int start = -1;
+
+        for (int x = xMin; x <= xMax + 1; x++) {
+            final int[] upper = (x <= xMax) ? spaceDot(source, x, lines.get(0), lines.get(1))
+                    : null;
+            final int[] lower = (upper != null) ? spaceDot(source, x, lines.get(1), lines.get(2))
+                    : null;
+
+            if (lower != null) {
+                if (start < 0) {
+                    start = x;
+                    uppers.clear();
+                    lowers.clear();
+                }
+
+                uppers.add(upper);
+                lowers.add(lower);
+            } else if (start >= 0) {
+                final int stop = x - 1;
+
+                if (isDot(source, start, stop, uppers, xMax) && isDot(
+                        source,
+                        start,
+                        stop,
+                        lowers,
+                        xMax)) {
+                    if (parts == null) {
+                        parts = getAllParts();
+                    }
+
+                    final List<Glyph> clefParts = getDottedClefParts(parts, start, stop);
+
+                    if (!clefParts.isEmpty()) {
+                        final Glyph glyph = system.registerGlyph(
+                                GlyphFactory.buildGlyph(clefParts),
+                                null);
+
+                        return ClefInter.create(
+                                glyph,
+                                F_CLEF,
+                                constants.dottedClefGrade.getValue(),
+                                staff,
+                                ClefKind.BASS);
+                    }
+                }
+
+                start = -1;
+            }
+        }
+
+        return null;
+    }
+
+    //-------//
+    // isDot //
+    //-------//
+    /**
+     * Tell whether the dot runs found in columns [start, stop] of a space make a dot: a
+     * blob wide enough that keeps its height across its width, with white on its right.
+     * <p>
+     * A slanted stroke, such as part of a treble clef, also gives short runs in a space, but
+     * they move up or down from column to column.
+     *
+     * @param source staff-free image
+     * @param start  first column with a dot run
+     * @param stop   last column with a dot run
+     * @param runs   the dot run (first, last ordinates) of each column
+     * @param xMax   maximum abscissa to look at
+     * @return true if so
+     */
+    private boolean isDot (ByteProcessor source,
+                           int start,
+                           int stop,
+                           List<int[]> runs,
+                           int xMax)
+    {
+        int top = Integer.MAX_VALUE;
+        int bottom = Integer.MIN_VALUE;
+        double minMid = Double.MAX_VALUE;
+        double maxMid = -Double.MAX_VALUE;
+
+        for (int[] run : runs) {
+            top = Math.min(top, run[0]);
+            bottom = Math.max(bottom, run[1]);
+            minMid = Math.min(minMid, 0.5 * (run[0] + run[1]));
+            maxMid = Math.max(maxMid, 0.5 * (run[0] + run[1]));
+        }
+
+        if (((stop - start + 1) < params.minDotSize) || ((maxMid - minMid) > params.maxDotDrift)) {
+            return false;
+        }
+
+        // White must follow the dot (on its left it may touch the clef body); its thinner
+        // right edge columns have no dot run of their own
+        int right = stop;
+
+        while ((right < xMax) && hasInk(source, right + 1, top, bottom)) {
+            right++;
+        }
+
+        return (right < xMax) && ((right - start + 1) <= params.maxDotSize);
+    }
+
+    //--------//
+    // hasInk //
+    //--------//
+    private static boolean hasInk (ByteProcessor source,
+                                   int x,
+                                   int yMin,
+                                   int yMax)
+    {
+        for (int y = yMin; y <= yMax; y++) {
+            if (source.get(x, y) == PixelSource.FOREGROUND) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    //----------//
+    // spaceDot //
+    //----------//
+    /**
+     * Report the ink run of a dot in the space between two staff lines at abscissa x.
+     *
+     * @param source staff-free image
+     * @param x      abscissa
+     * @param above  the line above the space
+     * @param below  the line below the space
+     * @return the run ordinates (first, last), or null if there is no such dot
+     */
+    private int[] spaceDot (ByteProcessor source,
+                            int x,
+                            LineInfo above,
+                            LineInfo below)
+    {
+        final double thickness = Math.max(above.getThickness(), below.getThickness());
+
+        return dotRun(
+                source,
+                x,
+                above.yAt(x),
+                below.yAt(x),
+                (int) Math.ceil(thickness / 2) + 1,
+                params.minDotSize,
+                params.maxDotSize,
+                params.maxDotShift);
+    }
+
+    //--------//
+    // dotRun //
+    //--------//
+    /**
+     * Report the ink run of a dot in a staff space at abscissa x: the only run in the space
+     * (lines and their margin excluded), short, near the middle of the space, and leaving
+     * some white.
+     *
+     * @param source   staff-free image
+     * @param x        abscissa
+     * @param yAbove   ordinate of the line above the space
+     * @param yBelow   ordinate of the line below the space
+     * @param margin   distance kept from each line
+     * @param minSize  minimum run length
+     * @param maxSize  maximum run length
+     * @param maxShift maximum distance of the run middle from the space middle
+     * @return the run ordinates (first, last), or null if there is no such dot
+     */
+    static int[] dotRun (ByteProcessor source,
+                         int x,
+                         int yAbove,
+                         int yBelow,
+                         int margin,
+                         int minSize,
+                         int maxSize,
+                         double maxShift)
+    {
+        final int yMin = Math.max(0, yAbove + margin);
+        final int yMax = Math.min(source.getHeight() - 1, yBelow - margin);
+
+        if ((yMax <= yMin) || (x < 0) || (x >= source.getWidth())) {
+            return null;
+        }
+
+        int[] run = null;
+        int first = -1;
+
+        for (int y = yMin; y <= (yMax + 1); y++) {
+            final boolean ink = (y <= yMax) && (source.get(x, y) == PixelSource.FOREGROUND);
+
+            if (ink) {
+                if (first < 0) {
+                    first = y;
+                }
+            } else if (first >= 0) {
+                if (run != null) {
+                    return null; // More than one run
+                }
+
+                run = new int[] { first, y - 1 };
+                first = -1;
+            }
+        }
+
+        if (run == null) {
+            return null;
+        }
+
+        final int length = run[1] - run[0] + 1;
+        final double middle = 0.5 * (yAbove + yBelow);
+
+        if ((length < minSize) || (length > maxSize) || (length > (yMax - yMin))
+                || (Math.abs((0.5 * (run[0] + run[1])) - middle) > maxShift)) {
+            return null;
+        }
+
+        return run;
+    }
+
+    //-------------//
+    // getAllParts //
+    //-------------//
+    /**
+     * Retrieve all glyph instances of the outer area that reach the inner area, however many.
+     *
+     * @return the parts
+     */
+    private List<Glyph> getAllParts ()
+    {
+        final ByteProcessor source = sheet.getPicture().getSource(Picture.SourceKey.NO_STAFF);
+        final ByteProcessor buf = new ByteProcessor(outerRect.width, outerRect.height);
+        buf.copyBits(source, -outerRect.x, -outerRect.y, Blitter.COPY);
+
+        final RunTable runTable = new RunTableFactory(VERTICAL).createTable(buf);
+        final List<Glyph> parts = GlyphFactory.buildGlyphs(runTable, outerRect.getLocation());
+        parts.removeIf(
+                part -> (part.getWeight() < params.minPartWeight) || !part.getBounds().intersects(
+                        innerRect));
+
+        return parts;
+    }
+
+    //--------------------//
+    // getDottedClefParts //
+    //--------------------//
+    /**
+     * Retrieve the parts of a bass clef whose dots occupy the abscissae [dotsLeft, dotsRight].
+     * <p>
+     * Its body is the heaviest part that starts left of the dots and reaches them. Like any
+     * bass clef body it must be tall and wide enough, cross the F line, and end above the
+     * bottom of the staff: an alto clef spans the whole staff, a treble clef goes past it on
+     * both sides. Parts within the body box (the inner curl of an old clef) and the dots
+     * complete the clef.
+     *
+     * @param parts     all parts
+     * @param dotsLeft  first abscissa of the dots
+     * @param dotsRight last abscissa of the dots
+     * @return the clef parts, empty if there is no such body
+     */
+    private List<Glyph> getDottedClefParts (List<Glyph> parts,
+                                            int dotsLeft,
+                                            int dotsRight)
+    {
+        Glyph body = null;
+
+        for (Glyph part : parts) {
+            final Rectangle b = part.getBounds();
+            final int right = b.x + b.width - 1;
+
+            if ((b.x < dotsLeft) && (right >= dotsLeft - params.maxBodyGap) && ((body == null)
+                    || (part.getWeight() > body.getWeight()))) {
+                body = part;
+            }
+        }
+
+        if (body == null) {
+            return Collections.emptyList();
+        }
+
+        final Rectangle box = body.getBounds();
+        final double x = box.getCenterX();
+        final double top = staff.pitchPositionOf(new Point2D.Double(x, box.y));
+        final double bottom = staff.pitchPositionOf(new Point2D.Double(x, box.y + box.height));
+
+        if ((box.height < params.minBodyHeight) || (box.width < params.minBodyWidth)
+                || (body.getWeight() < params.minGlyphWeight) || (top > UPPER_DOT_PITCH)
+                || (top < constants.minBodyTopPitch.getValue()) || (bottom < LOWER_DOT_PITCH)
+                || (bottom > constants.maxBodyBottomPitch.getValue())) {
+            return Collections.emptyList();
+        }
+
+        final List<Glyph> clefParts = new ArrayList<>();
+
+        for (Glyph part : parts) {
+            final Rectangle b = part.getBounds();
+
+            if (box.contains(b) || ((b.x <= dotsRight) && (b.x + b.width - 1 >= dotsLeft)
+                    && (b.y < box.y + box.height) && (b.y + b.height > box.y))) {
+                clefParts.add(part); // Body, inner parts, dots
+            }
+        }
+
+        return clefParts;
     }
 
     //--------------//
@@ -800,6 +1162,52 @@ public class ClefBuilder
                 3,
                 "Maximum acceptable rank in clef evaluation");
 
+        private final Constant.Ratio dottedClefGrade = new Constant.Ratio(
+                0.7,
+                "Grade of a bass clef found by its dots only");
+
+        private final Scale.Fraction minDotSize = new Scale.Fraction(
+                0.2,
+                "Minimum width and height of a bass clef dot");
+
+        private final Scale.Fraction maxDotSize = new Scale.Fraction(
+                0.75,
+                "Maximum width and height of a bass clef dot");
+
+
+
+
+
+        private final Scale.Fraction maxDotShift = new Scale.Fraction(
+                0.25,
+                "Maximum distance of a bass clef dot from the middle of its space");
+
+        private final Scale.Fraction maxDotDrift = new Scale.Fraction(
+                0.1,
+                "Maximum change in height of a bass clef dot across its width");
+
+        private final Scale.Fraction maxBodyGap = new Scale.Fraction(
+                1.0,
+                "Maximum gap between a bass clef body and its dots");
+
+        private final Constant.Double minBodyTopPitch = new Constant.Double(
+                "pitch",
+                -7.0,
+                "Minimum pitch of the top of a bass clef body");
+
+        private final Constant.Double maxBodyBottomPitch = new Constant.Double(
+                "pitch",
+                3.0,
+                "Maximum pitch of the bottom of a bass clef body");
+
+        private final Scale.Fraction minBodyHeight = new Scale.Fraction(
+                2.0,
+                "Minimum height of a bass clef body");
+
+        private final Scale.Fraction minBodyWidth = new Scale.Fraction(
+                1.0,
+                "Minimum width of a bass clef body");
+
         private final Constant.Ratio minRegisteredGrade = new Constant.Ratio(
                 0.65,
                 "Minimum grade for a staff header clef to be kept at all");
@@ -840,6 +1248,23 @@ public class ClefBuilder
 
         final int minGlyphWeight;
 
+        final int minDotSize;
+
+        final int maxDotSize;
+
+
+
+
+        final int maxDotShift;
+
+        final double maxDotDrift;
+
+        final int maxBodyGap;
+
+        final int minBodyHeight;
+
+        final int minBodyWidth;
+
         Parameters (Scale scale,
                     int staffSpecific)
         {
@@ -864,6 +1289,13 @@ public class ClefBuilder
                 maxPartGap = specific.toPixelsDouble(constants.maxPartGap);
                 maxGlyphHeight = specific.toPixelsDouble(constants.maxGlyphHeight);
                 minGlyphWeight = specific.toPixels(constants.minGlyphWeight);
+                minDotSize = specific.toPixels(constants.minDotSize);
+                maxDotSize = specific.toPixels(constants.maxDotSize);
+                maxDotShift = specific.toPixels(constants.maxDotShift);
+                maxDotDrift = Math.max(2.0, specific.toPixelsDouble(constants.maxDotDrift));
+                maxBodyGap = specific.toPixels(constants.maxBodyGap);
+                minBodyHeight = specific.toPixels(constants.minBodyHeight);
+                minBodyWidth = specific.toPixels(constants.minBodyWidth);
             }
         }
     }
