@@ -229,8 +229,10 @@ public class ClefBuilder
         // Register the remaining candidates, unless none of them is really a clef: the
         // header is erased before symbols are read, so a clef found on the first note
         // column of a staff that prints none takes that music with it.
-        if (!bestMap.isEmpty() && bestGrade(bestMap) >= constants.minRegisteredGrade
-                .getValue()) {
+        // The floor is low, for the faint clefs of old prints, but a weak C clef is most
+        // often a misread treble or bass clef.
+        if (!bestMap.isEmpty() && (bestGrade(bestMap) >= constants.minRegisteredGrade
+                .getValue()) && !isWeakCClef(bestMap)) {
             registerClefs(bestMap.values());
         } else if (!staff.isOneLineStaff()) {
             logger.debug("Staff#{} no header clef registered, candidates: {}", staff.getId(),
@@ -562,13 +564,28 @@ public class ClefBuilder
             return Collections.emptyList();
         }
 
-        final Rectangle box = body.getBounds();
+        // Staff-line removal can cut a thin body where the lines ran: gather the pieces
+        // left of the dots, within the reach of a body (three interlines).
+        final int reach = dotsLeft - (3 * scale.getInterline());
+        Rectangle box = body.getBounds();
+        int bodyWeight = body.getWeight();
+
+        for (Glyph part : parts) {
+            final Rectangle b = part.getBounds();
+
+            if ((part != body) && (b.x >= reach) && ((b.x + b.width - 1) < dotsLeft)) {
+                box = box.union(b);
+                bodyWeight += part.getWeight();
+            }
+        }
+
         final double x = box.getCenterX();
         final double top = staff.pitchPositionOf(new Point2D.Double(x, box.y));
         final double bottom = staff.pitchPositionOf(new Point2D.Double(x, box.y + box.height));
 
         if ((box.height < params.minBodyHeight) || (box.width < params.minBodyWidth)
-                || (body.getWeight() < params.minGlyphWeight) || (top > UPPER_DOT_PITCH)
+                || (bodyWeight < (constants.minBodyWeightRatio.getValue()
+                        * params.minGlyphWeight)) || (top > UPPER_DOT_PITCH)
                 || (top < constants.minBodyTopPitch.getValue()) || (bottom < LOWER_DOT_PITCH)
                 || (bottom > constants.maxBodyBottomPitch.getValue())) {
             return Collections.emptyList();
@@ -650,6 +667,60 @@ public class ClefBuilder
         }
 
         return best;
+    }
+
+    //-------------//
+    // isWeakCClef //
+    //-------------//
+    /**
+     * Tell whether the best clef candidate is a C clef too weak to be trusted.
+     * <p>
+     * The registration floor is low so that the faint treble and bass clefs of old prints
+     * are kept. A weak C clef is most often a misread one of those.
+     *
+     * @param bestMap the candidate clefs, per kind
+     * @return true if the best candidate is a C clef below the minimum C clef grade
+     */
+    private static boolean isWeakCClef (Map<ClefKind, ClefInter> bestMap)
+    {
+        ClefInter best = null;
+
+        for (ClefInter clef : bestMap.values()) {
+            if ((best == null) || (clef.getGrade() > best.getGrade())) {
+                best = clef;
+            }
+        }
+
+        return (best != null) && (best.getShape() == C_CLEF) && (best.getGrade() < constants
+                .minCClefGrade.getValue());
+    }
+
+    //-------------//
+    // plainOctave //
+    //-------------//
+    /**
+     * Take an octave-up clef read on weak evidence as the plain clef.
+     * <p>
+     * The octave mark is a small detail, not to be claimed when the clef itself is in doubt.
+     * Octave-up clefs are rare, while the octave-down treble clef is the usual tenor clef: only
+     * the octave-up forms are concerned.
+     *
+     * @param shape the shape assigned by the classifier
+     * @param grade the clef grade
+     * @return the shape to use
+     */
+    private static Shape plainOctave (Shape shape,
+                                      double grade)
+    {
+        if (grade >= constants.minOctaveGrade.getValue()) {
+            return shape;
+        }
+
+        return switch (shape) {
+        case G_CLEF_8VA -> G_CLEF;
+        case F_CLEF_8VA -> F_CLEF;
+        default -> shape;
+        };
     }
 
     //------------//
@@ -1005,11 +1076,12 @@ public class ClefBuilder
 
                 if (clefShapes.contains(shape)) {
                     final double grade = Grades.intrinsicRatio * eval.grade;
-                    ClefKind kind = ClefInter.kindOf(glyph.getCenter2D(), shape, staff);
+                    final Shape plain = plainOctave(shape, grade);
+                    ClefKind kind = ClefInter.kindOf(glyph.getCenter2D(), plain, staff);
                     ClefInter bestInter = bestMap.get(kind);
 
                     if ((bestInter == null) || (bestInter.getGrade() < grade)) {
-                        bestMap.put(kind, ClefInter.createValid(glyph, shape, grade, staff));
+                        bestMap.put(kind, ClefInter.createValid(glyph, plain, grade, staff));
                     }
                 }
             }
@@ -1208,9 +1280,21 @@ public class ClefBuilder
                 1.0,
                 "Minimum width of a bass clef body");
 
+        private final Constant.Ratio minBodyWeightRatio = new Constant.Ratio(
+                0.5,
+                "Minimum weight of a bass clef body, as a ratio of the minimum clef weight");
+
         private final Constant.Ratio minRegisteredGrade = new Constant.Ratio(
-                0.65,
+                0.1,
                 "Minimum grade for a staff header clef to be kept at all");
+
+        private final Constant.Ratio minCClefGrade = new Constant.Ratio(
+                0.65,
+                "Minimum grade for a staff header C clef to be kept");
+
+        private final Constant.Ratio minOctaveGrade = new Constant.Ratio(
+                0.65,
+                "Minimum grade for the octave mark of an octave-up header clef");
     }
 
     //------------//
