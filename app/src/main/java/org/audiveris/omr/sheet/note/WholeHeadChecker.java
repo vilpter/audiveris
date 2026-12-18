@@ -33,6 +33,7 @@ import org.audiveris.omr.sig.inter.HeadInter;
 
 import java.awt.Rectangle;
 import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.Deque;
 
 /**
@@ -47,6 +48,13 @@ import java.util.Deque;
  * So rather than match a template, we look at the ink the candidate lies on.
  * It is a whole head if this ink is a single blob which is as high as a head, clearly wider than a
  * half head is, and which encloses a hole (a stem-less black head has none).
+ * <p>
+ * An old engraving's whole head is a thin oval ring. Line removal cuts its hairline outline, and
+ * its ink often merges with a neighbour. When the ink test fails, such a head is judged by its
+ * hole instead, measured on the binary image where the staff lines still close the ring.
+ * <p>
+ * Either way, a head with a stem standing beside it is refused: it is a half head whose stem was
+ * not linked.
  */
 public class WholeHeadChecker
 {
@@ -74,6 +82,9 @@ public class WholeHeadChecker
     /** Ink, with staff lines removed. */
     private final ByteProcessor ink;
 
+    /** Binary ink, staff lines included, for the hole test. Null if the hole test is off. */
+    private final ByteProcessor binary;
+
     //~ Constructors -------------------------------------------------------------------------------
 
     /**
@@ -85,6 +96,8 @@ public class WholeHeadChecker
     {
         scale = sheet.getScale();
         ink = sheet.getPicture().getSource(Picture.SourceKey.NO_STAFF);
+        binary = constants.holeTest.isSet() ? sheet.getPicture().getSource(
+                Picture.SourceKey.BINARY) : null;
     }
 
     //~ Methods ------------------------------------------------------------------------------------
@@ -93,12 +106,32 @@ public class WholeHeadChecker
     // check //
     //-------//
     /**
+     * Check the provided stem-less head candidate, by its ink and else by its hole.
+     *
+     * @param head the candidate head
+     * @return the bounds of the whole head if the candidate is a whole head, null otherwise
+     */
+    public Rectangle check (HeadInter head)
+    {
+        final Rectangle res = checkInk(head);
+
+        if ((res != null) || !constants.holeTest.isSet()) {
+            return res;
+        }
+
+        return checkHole(head);
+    }
+
+    //----------//
+    // checkInk //
+    //----------//
+    /**
      * Check the ink under the provided stem-less head candidate.
      *
      * @param head the candidate head
      * @return the bounds of the whole head ink if the candidate is a whole head, null otherwise
      */
-    public Rectangle check (HeadInter head)
+    private Rectangle checkInk (HeadInter head)
     {
         final int interline = scale.getInterline();
         final int margin = scale.toPixels(constants.searchMargin);
@@ -140,6 +173,10 @@ public class WholeHeadChecker
                 || (blobBox.height > (constants.maxHeightRatio.getValue() * interline))
                 || (ratio < constants.minWidthRatio.getValue())
                 || (ratio > constants.maxWidthRatio.getValue())) {
+            return null;
+        }
+
+        if (constants.stemGuard.isSet() && hasStemBeside(blobBox, interline)) {
             return null;
         }
 
@@ -281,6 +318,257 @@ public class WholeHeadChecker
         return area;
     }
 
+    //-----------//
+    // checkHole //
+    //-----------//
+    /**
+     * Tell whether the candidate is the head of an old engraving's whole note, from its hole.
+     * <p>
+     * Such a head is a thin oval ring, about 1.5 interlines wide and 1 high, with a hole wider than
+     * 0.85 interline and clearly wider than high. The hole is measured on the binary image, staff
+     * lines included, so a line closes the ring where line removal would open it.
+     * Letters, accidentals and rests have narrower or taller holes, or a stroke that leaves the
+     * hole vertically (the stems of a sharp, a flat or a letter): no vertical ink run from the hole
+     * may go further than 0.8 interline.
+     *
+     * @param head the candidate head
+     * @return the head bounds if accepted, null otherwise
+     */
+    private Rectangle checkHole (HeadInter head)
+    {
+        final int il = scale.getInterline();
+        final Rectangle box = head.getBounds();
+        final int gx = (int) Math.round(constants.holeWindowX.getValue() * il);
+        final int gy = (int) Math.round(constants.holeWindowY.getValue() * il);
+        final Rectangle win = new Rectangle(
+                box.x - gx,
+                box.y - gy,
+                box.width + (2 * gx),
+                box.height + (2 * gy));
+        win.setBounds(win.intersection(new Rectangle(0, 0, binary.getWidth(), binary
+                .getHeight())));
+
+        if (win.isEmpty()) {
+            return null;
+        }
+
+        // Background reached from the window border
+        final boolean[] seen = new boolean[win.width * win.height];
+        final Deque<int[]> stack = new ArrayDeque<>();
+
+        for (int x = win.x; x < (win.x + win.width); x++) {
+            seedWhite(win, seen, stack, x, win.y);
+            seedWhite(win, seen, stack, x, win.y + win.height - 1);
+        }
+
+        for (int y = win.y; y < (win.y + win.height); y++) {
+            seedWhite(win, seen, stack, win.x, y);
+            seedWhite(win, seen, stack, win.x + win.width - 1, y);
+        }
+
+        fillWhite(win, seen, stack);
+
+        // Enclosed background components: keep the largest one, by its label
+        final int[] label = new int[win.width * win.height];
+        int next = 0;
+        int bestLabel = 0;
+        int bestArea = 0;
+
+        for (int y = win.y; y < (win.y + win.height); y++) {
+            for (int x = win.x; x < (win.x + win.width); x++) {
+                if (!seen[index(win, x, y)] && !isBinFore(x, y)) {
+                    next++;
+
+                    int area = 0;
+                    seedWhite(win, seen, stack, x, y);
+
+                    while (!stack.isEmpty()) {
+                        final int[] p = stack.pop();
+                        label[index(win, p[0], p[1])] = next;
+                        area++;
+                        seedWhite(win, seen, stack, p[0] + 1, p[1]);
+                        seedWhite(win, seen, stack, p[0] - 1, p[1]);
+                        seedWhite(win, seen, stack, p[0], p[1] + 1);
+                        seedWhite(win, seen, stack, p[0], p[1] - 1);
+                    }
+
+                    if (area > bestArea) {
+                        bestArea = area;
+                        bestLabel = next;
+                    }
+                }
+            }
+        }
+
+        if ((bestLabel == 0) || (bestArea < (constants.minOldHoleArea.getValue() * il * il))) {
+            return null;
+        }
+
+        // Hole extent, and its top and bottom per column
+        final int[] tops = new int[win.width];
+        final int[] bots = new int[win.width];
+        Arrays.fill(tops, Integer.MAX_VALUE);
+        Arrays.fill(bots, Integer.MIN_VALUE);
+
+        int xMin = Integer.MAX_VALUE;
+        int xMax = Integer.MIN_VALUE;
+        int yMin = Integer.MAX_VALUE;
+        int yMax = Integer.MIN_VALUE;
+
+        for (int y = win.y; y < (win.y + win.height); y++) {
+            for (int x = win.x; x < (win.x + win.width); x++) {
+                if (label[index(win, x, y)] == bestLabel) {
+                    final int c = x - win.x;
+                    tops[c] = Math.min(tops[c], y);
+                    bots[c] = Math.max(bots[c], y);
+                    xMin = Math.min(xMin, x);
+                    xMax = Math.max(xMax, x);
+                    yMin = Math.min(yMin, y);
+                    yMax = Math.max(yMax, y);
+                }
+            }
+        }
+
+        final int hw = xMax - xMin + 1;
+        final int hh = yMax - yMin + 1;
+
+        if ((hw < (constants.minOldHoleWidth.getValue() * il))
+                || (hw > (constants.maxOldHoleWidth.getValue() * il))
+                || (hh > (constants.maxOldHoleHeight.getValue() * il))
+                || (hw < (constants.minOldHoleRatio.getValue() * hh))) {
+            return null;
+        }
+
+        // Vertical runs leaving the hole through its top or bottom, in and just beside its columns.
+        // A hole column always has a pixel: the hole is 4-connected, so its columns are contiguous.
+        final int cap = 3 * il;
+        int vrun = 0;
+
+        for (int x = xMin - 2; x <= (xMax + 2); x++) {
+            if ((x < 0) || (x >= binary.getWidth())) {
+                continue;
+            }
+
+            final int c = Math.max(xMin, Math.min(xMax, x)) - win.x;
+            int up = 0;
+
+            for (int y = tops[c] - 1; (y >= 0) && isBinFore(x, y) && (up < cap); y--) {
+                up++;
+            }
+
+            int down = 0;
+
+            for (int y = bots[c] + 1; (y < binary.getHeight()) && isBinFore(x, y)
+                    && (down < cap); y++) {
+                down++;
+            }
+
+            vrun = Math.max(vrun, Math.max(up, down));
+        }
+
+        if (vrun > (constants.maxOldVerticalRun.getValue() * il)) {
+            return null;
+        }
+
+        if (constants.stemGuard.isSet() && hasStemBeside(box, il)) {
+            return null;
+        }
+
+        return box;
+    }
+
+    //---------------//
+    // hasStemBeside //
+    //---------------//
+    /**
+     * Tell whether a stem stands beside the head, perhaps not touching it.
+     * <p>
+     * A half head whose stem was not linked looks like a whole head. A stem may stop short of its
+     * head, and a worn hairline stem is broken into dashes: so we count the ink, in the staff-free
+     * image, in a column close to the head's left or right side. A stem has at least 1.5
+     * interlines of ink within 3.5 interlines on one side of the head, and next to none on the
+     * other side (a barline has ink on both sides).
+     *
+     * @param head      the head box
+     * @param interline the sheet interline
+     * @return true if a stem stands beside
+     */
+    private boolean hasStemBeside (Rectangle head,
+                                   int interline)
+    {
+        final int near = (int) Math.round(0.35 * interline);
+        final int reach = (int) Math.round(3.5 * interline);
+        final int minInk = (int) Math.round(1.5 * interline);
+        final int maxOther = (int) Math.round(0.5 * interline);
+        final int skip = (int) Math.round(0.1 * interline);
+        final int[][] sides = {
+                { head.x - near, head.x + near },
+                { head.x + head.width - 1 - near, head.x + head.width - 1 + near } };
+
+        for (int[] side : sides) {
+            for (int x = Math.max(0, side[0]); x <= Math.min(ink.getWidth() - 1, side[1]); x++) {
+                final int up = inkCount(x, head.y - reach, head.y - skip);
+                final int down = inkCount(
+                        x,
+                        head.y + head.height + skip,
+                        head.y + head.height + reach);
+
+                if (((up >= minInk) && (down <= maxOther)) || ((down >= minInk)
+                        && (up <= maxOther))) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private int inkCount (int x,
+                          int yMin,
+                          int yMax)
+    {
+        int count = 0;
+
+        for (int y = Math.max(0, yMin); y <= Math.min(ink.getHeight() - 1, yMax); y++) {
+            if (ink.get(x, y) == PixelSource.FOREGROUND) {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    private boolean isBinFore (int x,
+                               int y)
+    {
+        return binary.get(x, y) == PixelSource.FOREGROUND;
+    }
+
+    private void seedWhite (Rectangle win,
+                            boolean[] mark,
+                            Deque<int[]> stack,
+                            int x,
+                            int y)
+    {
+        if (win.contains(x, y) && !mark[index(win, x, y)] && !isBinFore(x, y)) {
+            mark[index(win, x, y)] = true;
+            stack.push(new int[] { x, y });
+        }
+    }
+
+    private void fillWhite (Rectangle win,
+                            boolean[] mark,
+                            Deque<int[]> stack)
+    {
+        while (!stack.isEmpty()) {
+            final int[] p = stack.pop();
+            seedWhite(win, mark, stack, p[0] + 1, p[1]);
+            seedWhite(win, mark, stack, p[0] - 1, p[1]);
+            seedWhite(win, mark, stack, p[0], p[1] + 1);
+            seedWhite(win, mark, stack, p[0], p[1] - 1);
+        }
+    }
+
     private int index (Rectangle box,
                        int x,
                        int y)
@@ -341,5 +629,45 @@ public class WholeHeadChecker
         private final Constant.Ratio minHoleRatio = new Constant.Ratio(
                 0.005,
                 "Minimum hole area of a whole head, as ratio of interline squared");
+
+        private final Constant.Boolean stemGuard = new Constant.Boolean(
+                true,
+                "Should we refuse a whole head with a stem standing beside it?");
+
+        private final Constant.Boolean holeTest = new Constant.Boolean(
+                true,
+                "Should we accept an old whole head by its hole, when the ink test fails?");
+
+        private final Constant.Ratio holeWindowX = new Constant.Ratio(
+                0.3,
+                "Horizontal margin of the hole search window, in interlines");
+
+        private final Constant.Ratio holeWindowY = new Constant.Ratio(
+                0.15,
+                "Vertical margin of the hole search window, in interlines");
+
+        private final Constant.Ratio minOldHoleArea = new Constant.Ratio(
+                0.003,
+                "Minimum hole area of an old whole head, as ratio of interline squared");
+
+        private final Constant.Ratio minOldHoleWidth = new Constant.Ratio(
+                0.85,
+                "Minimum hole width of an old whole head, in interlines");
+
+        private final Constant.Ratio maxOldHoleWidth = new Constant.Ratio(
+                1.5,
+                "Maximum hole width of an old whole head, in interlines");
+
+        private final Constant.Ratio maxOldHoleHeight = new Constant.Ratio(
+                0.8,
+                "Maximum hole height of an old whole head, in interlines");
+
+        private final Constant.Ratio minOldHoleRatio = new Constant.Ratio(
+                1.6,
+                "Minimum hole width over height of an old whole head");
+
+        private final Constant.Ratio maxOldVerticalRun = new Constant.Ratio(
+                0.8,
+                "Maximum vertical ink run out of the hole of an old whole head, in interlines");
     }
 }
