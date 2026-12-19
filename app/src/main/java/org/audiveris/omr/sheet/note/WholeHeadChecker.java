@@ -325,8 +325,9 @@ public class WholeHeadChecker
      * Tell whether the candidate is the head of an old engraving's whole note, from its hole.
      * <p>
      * Such a head is a thin oval ring, about 1.5 interlines wide and 1 high, with a hole wider than
-     * 0.85 interline and clearly wider than high. The hole is measured on the binary image, staff
-     * lines included, so a line closes the ring where line removal would open it.
+     * 0.85 interline, at least 0.2 interline high, and clearly wider than high. A thinner hole is a
+     * gap between two strokes, not the inside of a ring. The hole is measured on the binary image,
+     * staff lines included, so a line closes the ring where line removal would open it.
      * Letters, accidentals and rests have narrower or taller holes, or a stroke that leaves the
      * hole vertically (the stems of a sharp, a flat or a letter): no vertical ink run from the hole
      * may go further than 0.8 interline.
@@ -434,6 +435,7 @@ public class WholeHeadChecker
 
         if ((hw < (constants.minOldHoleWidth.getValue() * il))
                 || (hw > (constants.maxOldHoleWidth.getValue() * il))
+                || (hh < (constants.minOldHoleHeight.getValue() * il))
                 || (hh > (constants.maxOldHoleHeight.getValue() * il))
                 || (hw < (constants.minOldHoleRatio.getValue() * hh))) {
             return null;
@@ -657,6 +659,10 @@ public class WholeHeadChecker
         private final Constant.Ratio maxOldHoleWidth = new Constant.Ratio(
                 1.5,
                 "Maximum hole width of an old whole head, in interlines");
+
+        private final Constant.Ratio minOldHoleHeight = new Constant.Ratio(
+                0.2,
+                "Minimum hole height of an old whole head, in interlines");
 
         private final Constant.Ratio maxOldHoleHeight = new Constant.Ratio(
                 0.8,
